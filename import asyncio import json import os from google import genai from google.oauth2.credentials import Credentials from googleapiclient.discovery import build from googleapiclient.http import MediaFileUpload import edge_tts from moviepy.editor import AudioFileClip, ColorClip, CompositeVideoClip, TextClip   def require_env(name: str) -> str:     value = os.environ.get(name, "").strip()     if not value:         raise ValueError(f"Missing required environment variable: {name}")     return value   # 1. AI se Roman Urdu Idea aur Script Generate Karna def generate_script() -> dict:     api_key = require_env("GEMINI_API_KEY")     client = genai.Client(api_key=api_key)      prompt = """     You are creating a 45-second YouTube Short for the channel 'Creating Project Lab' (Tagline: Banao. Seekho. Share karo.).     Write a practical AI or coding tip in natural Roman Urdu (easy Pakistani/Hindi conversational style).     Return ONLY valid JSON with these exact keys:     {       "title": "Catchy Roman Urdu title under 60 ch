@@ -1,0 +1,150 @@
+import asyncio
+import json
+import os
+from google import genai
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+import edge_tts
+from moviepy.editor import AudioFileClip, ColorClip, CompositeVideoClip, TextClip
+
+
+def require_env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing required environment variable: {name}")
+    return value
+
+
+# 1. AI se Roman Urdu Idea aur Script Generate Karna
+def generate_script() -> dict:
+    api_key = require_env("GEMINI_API_KEY")
+    client = genai.Client(api_key=api_key)
+
+    prompt = """
+    You are creating a 45-second YouTube Short for the channel 'Creating Project Lab' (Tagline: Banao. Seekho. Share karo.).
+    Write a practical AI or coding tip in natural Roman Urdu (easy Pakistani/Hindi conversational style).
+    Return ONLY valid JSON with these exact keys:
+    {
+      "title": "Catchy Roman Urdu title under 60 chars #Shorts",
+      "description": "Short Roman Urdu description with 3 hashtags",
+      "script": "Spoken narration for 40-45 seconds in clear Urdu/Roman Urdu",
+      "headline": "Short 4-5 word hook text for screen"
+    }
+    """
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config={"response_mime_type": "application/json"},
+    )
+
+    if not response.text:
+        raise RuntimeError("Gemini returned an empty response.")
+
+    data = json.loads(response.text)
+    for key in ("title", "description", "script", "headline"):
+        if not str(data.get(key, "")).strip():
+            raise ValueError(f"Missing '{key}' in Gemini JSON response.")
+
+    data["title"] = str(data["title"]).strip()[:100]
+    data["description"] = str(data["description"]).strip()
+    data["script"] = str(data["script"]).strip()
+    data["headline"] = str(data["headline"]).strip()
+    return data
+
+
+# 2. Free Urdu Voiceover Generate Karna (Edge-TTS)
+async def generate_voiceover(script_text: str, output_audio: str = "voice.mp3") -> None:
+    communicate = edge_tts.Communicate(script_text, "ur-PK-AsadNeural")
+    await communicate.save(output_audio)
+
+
+# 3. Dark Teal Short Video Banana (1080x1920)
+def create_video(
+    headline: str,
+    audio_path: str = "voice.mp3",
+    output_video: str = "final_short.mp4",
+) -> None:
+    audio = AudioFileClip(audio_path)
+    bg = None
+    txt = None
+    video = None
+
+    try:
+        duration = audio.duration
+        bg = ColorClip(size=(1080, 1920), color=(15, 46, 54), duration=duration)
+        txt = (
+            TextClip(
+                headline,
+                fontsize=70,
+                color="white",
+                size=(900, None),
+                method="caption",
+            )
+            .set_position("center")
+            .set_duration(duration)
+        )
+
+        video = CompositeVideoClip([bg, txt]).set_audio(audio)
+        video.write_videofile(
+            output_video,
+            fps=24,
+            codec="libx264",
+            audio_codec="aac",
+            logger=None,
+        )
+    finally:
+        if video is not None:
+            video.close()
+        if txt is not None:
+            txt.close()
+        if bg is not None:
+            bg.close()
+        audio.close()
+
+
+# 4. YouTube par Upload Karna
+def upload_to_youtube(video_path: str, title: str, description: str) -> None:
+    creds = Credentials(
+        token=None,
+        refresh_token=require_env("YT_REFRESH_TOKEN"),
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=require_env("YT_CLIENT_ID"),
+        client_secret=require_env("YT_CLIENT_SECRET"),
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description,
+            "tags": ["AI", "Roman Urdu", "Creating Project Lab", "Shorts"],
+            "categoryId": "28",  # Science & Technology
+        },
+        "status": {
+            "privacyStatus": "private",  # Check karne ke baad 'public' kar dein
+        },
+    }
+
+    media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = request.execute()
+    print("Uploaded Video ID:", response["id"])
+
+
+def main() -> None:
+    print("Step 1: Script ban rahi hai...")
+    data = generate_script()
+
+    print("Step 2: Voiceover ban raha hai...")
+    asyncio.run(generate_voiceover(data["script"]))
+
+    print("Step 3: Video render ho rahi hai...")
+    create_video(data["headline"])
+
+    print("Step 4: YouTube par upload ho rahi hai...")
+    upload_to_youtube("final_short.mp4", data["title"], data["description"])
+
+
+if __name__ == "__main__":
+    main()
